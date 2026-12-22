@@ -6,9 +6,10 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"strconv"
 
+	"github.com/crc-org/vfkit/pkg/vsockproxy"
 	"github.com/inetaf/tcpproxy"
+	log "github.com/sirupsen/logrus"
 )
 
 func ExposeVsock(vm *VirtualMachine, port uint32, vsockPath string, listen bool) (io.Closer, error) {
@@ -75,46 +76,22 @@ func connectVsock(vm *VirtualMachine, port uint32, vsockPath string) (io.Closer,
 // listenVsock proxies connections from a vsock port to a host unix socket.
 // This allows the guest to initiate connections to the host over vsock
 func listenVsock(vm *VirtualMachine, port uint32, vsockPath string) (io.Closer, error) {
-	var proxy tcpproxy.Proxy
-	// listen for connections on the vsock port
-	proxy.ListenFunc = func(_, laddr string) (net.Listener, error) {
-		parsed, err := url.Parse(laddr)
-		if err != nil {
-			return nil, err
-		}
-		switch parsed.Scheme {
-		case "vsock":
-			port, err := strconv.ParseUint(parsed.Port(), 10, 32)
-			if err != nil {
-				return nil, err
-			}
-			socketDevices := vm.SocketDevices()
-			if len(socketDevices) != 1 {
-				return nil, fmt.Errorf("VM has too many/not enough virtio-vsock devices (%d)", len(socketDevices))
-			}
-			return socketDevices[0].Listen(uint32(port))
-		default:
-			return nil, fmt.Errorf("unexpected scheme '%s'", parsed.Scheme)
-		}
+	dest, err := url.Parse(fmt.Sprintf("unix:%s", vsockPath))
+	if err != nil {
+		return nil, err
 	}
-
-	proxy.AddRoute(fmt.Sprintf("vsock://:%d", port), &tcpproxy.DialProxy{
-		Addr: fmt.Sprintf("unix:%s", vsockPath),
-		// when there's a connection to the vsock listener, connect to the provided unix socket
-		DialContext: func(ctx context.Context, _, addr string) (conn net.Conn, e error) {
-			parsed, err := url.Parse(addr)
-			if err != nil {
-				return nil, err
-			}
-			switch parsed.Scheme {
-			case "unix":
-				var d net.Dialer
-				return d.DialContext(ctx, parsed.Scheme, parsed.Path)
-			default:
-				return nil, fmt.Errorf("unexpected scheme '%s'", parsed.Scheme)
-			}
-		},
-	})
-
-	return &proxy, proxy.Start()
+	socketDevices := vm.SocketDevices()
+	if len(socketDevices) != 1 {
+		return nil, fmt.Errorf("VM has too many/not enough virtio-vsock devices (%d)", len(socketDevices))
+	}
+	listener, err := socketDevices[0].Listen(port)
+	if err != nil {
+		return nil, err
+	}
+	// Not tcpproxy: its listener loop ends for good on the first Accept error.
+	go vsockproxy.Serve(listener, func(ctx context.Context) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", dest.Path)
+	}, log.Warnf)
+	return listener, nil
 }
