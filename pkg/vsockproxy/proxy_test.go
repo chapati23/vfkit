@@ -246,3 +246,126 @@ func TestServeSurvivesConnectionsClosedAtOnce(t *testing.T) {
 		roundTrip(t, path)
 	}
 }
+
+// countedConn counts the first Close of a connection. It embeds *net.UnixConn, so
+// the half-close methods stay visible to copyHalf.
+type countedConn struct {
+	*net.UnixConn
+	once   sync.Once
+	closed *atomic.Int64
+}
+
+func (c *countedConn) Close() error {
+	c.once.Do(func() { c.closed.Add(1) })
+	return c.UnixConn.Close()
+}
+
+type countingListener struct {
+	net.Listener
+	accepted, closed atomic.Int64
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.accepted.Add(1)
+	return &countedConn{UnixConn: c.(*net.UnixConn), closed: &l.closed}, nil
+}
+
+// Every accepted and every dialled connection must be closed, also when the
+// client goes away without a clean end.
+func TestServeClosesBothConnections(t *testing.T) {
+	up, upPath := listenUnix(t)
+	handle(up, echo)
+	inner, path := listenUnix(t)
+	ln := &countingListener{Listener: inner}
+	var dialled, dialledClosed atomic.Int64
+	go Serve(ln, func(ctx context.Context) (net.Conn, error) {
+		c, err := dialUnix(upPath)(ctx)
+		if err != nil {
+			return nil, err
+		}
+		dialled.Add(1)
+		return &countedConn{UnixConn: c.(*net.UnixConn), closed: &dialledClosed}, nil
+	}, t.Logf)
+
+	const rounds = 150
+	for range rounds {
+		roundTrip(t, path)
+		c := connect(t, path)
+		if _, err := c.Write([]byte("abrupt")); err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+	}
+
+	deadline := time.Now().Add(testTimeout)
+	for {
+		a, ac, d, dc := ln.accepted.Load(), ln.closed.Load(), dialled.Load(), dialledClosed.Load()
+		if a == 2*rounds && ac == a && d == a && dc == d {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("accepted %d, closed %d; dialled %d, closed %d; want %d each", a, ac, d, dc, 2*rounds)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// brokenListener fails every Accept until it is closed.
+type brokenListener struct {
+	net.Listener
+	calls  atomic.Int64
+	closed atomic.Bool
+}
+
+func (l *brokenListener) Accept() (net.Conn, error) {
+	if l.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	l.calls.Add(1)
+	return nil, errors.New("broken")
+}
+
+func TestServeDoesNotSpinOnAcceptErrors(t *testing.T) {
+	inner, _ := listenUnix(t)
+	ln := &brokenListener{Listener: inner}
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		Serve(ln, nil, func(string, ...any) {})
+	}()
+	time.Sleep(200 * time.Millisecond)
+	ln.closed.Store(true)
+	select {
+	case <-done:
+	case <-time.After(testTimeout):
+		t.Fatal("Serve did not return after Close")
+	}
+	// Sleep never returns early, so the elapsed time bounds the calls on any host.
+	limit := int64(time.Since(start)/acceptRetryDelay) + 1
+	if n := ln.calls.Load(); n < 2 || n > limit {
+		t.Fatalf("%d Accept calls, want 2 to %d", n, limit)
+	}
+}
+
+// halfConn is a connection at EOF that records which halves were closed.
+type halfConn struct {
+	net.Conn
+	readClosed, writeClosed int
+}
+
+func (c *halfConn) Read([]byte) (int, error) { return 0, io.EOF }
+func (c *halfConn) CloseRead() error         { c.readClosed++; return nil }
+func (c *halfConn) CloseWrite() error        { c.writeClosed++; return nil }
+
+func TestCopyHalfClosesOnlyItsDirection(t *testing.T) {
+	dst, src := &halfConn{}, &halfConn{}
+	copyHalf(dst, src)
+	if dst.writeClosed != 1 || dst.readClosed != 0 || src.readClosed != 1 || src.writeClosed != 0 {
+		t.Fatalf("dst %+v, src %+v; want one CloseWrite on dst and one CloseRead on src", *dst, *src)
+	}
+}
